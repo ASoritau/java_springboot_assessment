@@ -2,7 +2,7 @@
 
 A small text analysis platform built with Java 17 and Spring Boot 3.3.5, made of three independently deployable services that other internal services call over REST.
 
-This README covers **Phase 1: Environment & Tooling**: prerequisites, build, test, run, and sample requests for every endpoint. The design brief (service decomposition, API design, performance) will be added later.
+This README covers **Phase 1: Environment & Tooling** (prerequisites, build, test, run, sample requests for every endpoint) and the **Design brief** (service decomposition, API design, performance and limitations).
 
 ## Services
 
@@ -239,3 +239,110 @@ If the statistics service is down, text analysis still succeeds; that data point
 - **Port already in use:** Start the service on another port (see [Run the services](#run-the-services)).
 - **`503 Service Unavailable` from the processing service:** The analysis service is not running or is not reachable at `services.analysis.base-url`.
 - **`422` on text with accented characters from a Windows terminal:** The terminal sent non-UTF-8 bytes. Send the text from a UTF-8 file with `--data-binary "@file.txt"` instead.
+
+## Design brief
+
+### Request sequence
+
+The diagram shows how one text moves through the services, and how a later statistics read is separate from it. The source is in [`docs/request-sequence.svg`](docs/request-sequence.svg).
+
+![Request sequence: a client posts text to processing, which calls analysis synchronously and reports the word count to statistics asynchronously; a later GET reads statistics](docs/request-sequence.svg)
+
+### Service decomposition
+
+The platform has three services, split by responsibility and by what each one needs to scale on:
+
+- **`text-processing-service`** is the only public entry point. It owns input handling (raw body or upload, UTF-8 decoding, size limit), orchestration, and error mapping for clients. It is I/O-bound: it buffers uploads and waits on the analysis call.
+- **`text-analysis-service`** is pure computation. It is stateless and CPU-bound, and it changes only when the text rules change (what a word or a sentence is).
+- **`text-statistics-service`** owns the only state: lifetime totals and the 60-second window. It is the only service whose data outlives a request.
+
+Keeping analysis separate lets the CPU-heavy part scale without the I/O-heavy front end, and keeping statistics separate isolates the one stateful component.
+
+Communication is deliberately mixed:
+
+- **Analysis is synchronous REST.** The client needs the result before it can answer.
+- **Statistics is asynchronous, fire-and-forget.** The client does not need it, so a slow or failed statistics service must never delay or fail an analysis.
+
+**Scaling and replicas**
+
+- **Analysis:** stateless, so replicas behind a load balancer need no changes. Scale on CPU, with `/actuator/health` as the health check.
+- **Processing:** also stateless, so it replicates the same way. Each request holds its whole body in memory, so memory per replica bounds concurrency. The 2 MiB limit must also be enforced at the load balancer, so oversized bodies never reach the service.
+- **Statistics:** this is the real problem. Each replica keeps its own totals, so a `GET` answered by one replica can disagree with a `POST` recorded on another. Options, in order of preference:
+  1. A shared store. For this size, Redis: `INCRBY` for totals, and a sorted set scored by timestamp for the window, where eviction becomes `ZREMRANGEBYSCORE`. The add, evict and sum must run atomically, for example in a Lua script, to replace the in-process lock.
+  2. A single writer with read replicas.
+  3. An event stream (for example Kafka) consumed by a statistics service that owns its own store.
+
+The client-side URLs also change. Processing uses fixed base URLs today; with replicas it would point at a load balancer or a service-discovery name. Retries are not implemented. They would be safe for analysis, which has no side effects, but not for statistics writes without idempotency keys.
+
+### API design
+
+| Service | Method and path | Request | Success response |
+|---------|-----------------|---------|------------------|
+| processing | `POST /api/v1/text-analyses` | `text/plain` body, or `multipart/form-data` with part `file` | `200` analysis result |
+| analysis (internal) | `POST /api/v1/analyses` | `application/json`: `{"text": "..."}`, not blank | `200` analysis result |
+| statistics | `GET /api/v1/stats` | none | `200` stats |
+| statistics (internal) | `POST /api/v1/stats/records` | `application/json`: `{"wordCount": n}`, `n >= 0` | `204` |
+
+Response shapes:
+
+- **Analysis result:** `wordCount`, `characterCount`, `byteCount`, `topWords` (up to 10 of `{word, count}`) and `sentences` (strings).
+- **Stats:** `totalWordsProcessed`, `totalTextsProcessed`, `averageWordsPerText`, `averageWordsPerTextLast60Seconds`, `textsProcessedLast60Seconds`. Averages are `0.0` when there is no data.
+
+**Error handling.** All errors are RFC 7807 problem details (`application/problem+json`). The statuses are:
+
+| Status | Meaning |
+|--------|---------|
+| 400 | Blank or missing text, missing `file` part, invalid JSON or values on internal endpoints |
+| 413 | Text or upload larger than 2 MiB |
+| 415 | Unsupported `Content-Type` |
+| 422 | Content is not valid UTF-8 |
+| 502 | Analysis service returned an error (the caller did not cause it) |
+| 503 | Analysis service unreachable or timed out |
+
+Statistics failures never appear in the response. The processing service logs them and returns the analysis result.
+
+**Trade-off: asynchronous statistics reporting.** Processing reports each word count in the background, so analysis latency does not include the statistics call, and a statistics outage cannot break analysis. The cost:
+
+- A text is counted only if the publish succeeds. There are no retries and no dead-letter queue, so counts drop during an outage.
+- Statistics can lag the analysis response. A `GET` straight after a `POST` may not include that text yet.
+- The publisher runs on Spring's auto-configured task executor, whose queue is unbounded. A long statistics outage grows the queue, and therefore memory, without limit.
+
+I chose this because the assignment treats statistics as secondary to the analysis result. The fixes are a bounded queue with a counted drop policy, batched writes, and retries with idempotency keys if counts must be exact.
+
+### Performance
+
+**Bottlenecks, roughly in order of impact:**
+
+1. **Memory per request.** An upload is buffered as bytes, then decoded to a `String`, then analysed, then serialised. Under concurrency, heap use is about the number of in-flight requests times the text size, multiplied by several copies. `text.getBytes(UTF_8)` also copies the whole text again just to get the byte count.
+2. **Synchronous hop.** Processing blocks a Tomcat thread for each request while analysis runs, up to the 10 s read timeout. A slow analysis service therefore ties up processing threads.
+3. **HTTP connections.** The clients use `SimpleClientHttpRequestFactory`, which has no connection pool. Connection reuse depends on the JDK's basic keep-alive cache, which is limited under concurrency.
+4. **Statistics lock.** `StatisticsRegistry` serialises all writes and reads behind one lock. That is cheap at modest rates but becomes a contention point under high load.
+5. **Analysis CPU.** A regex pass over the text, a `HashMap` of words, a full sort of the distinct words to take the top 10, and a sentence regex. A bounded heap would make the top-10 step linear in the number of distinct words.
+6. **Response size.** The sentence list can be as large as the input, so the response can be as large as the request.
+
+**Improvements to make, in order:**
+
+- Use a single pass in the analyser, a bounded min-heap for the top 10, and compute the byte count from the encoder rather than a second copy.
+- Replace the request factory with a pooled client, such as Apache HttpClient 5 behind `RestClient`.
+- Give the statistics publisher a bounded queue with a counted drop policy, and batch writes.
+- Add an optional flag to omit sentences from the response for callers that only need counts.
+- If the project moves to Java 21, consider virtual threads for the blocking calls.
+
+**How to measure**
+
+- **Load:** k6 or Gatling against the processing endpoint, using three text sizes (1 KB, 100 KB and 2 MiB) and concurrency levels of 1, 10, 50 and 200.
+- **Metrics:** p50, p95 and p99 latency; throughput; error rate by status; heap after GC; GC pause time; live thread count. Micrometer collects these. Only `health` and `info` are exposed today, so the metrics endpoint and a Prometheus registry dependency would need adding to the `pom.xml` files.
+- **Method:** change one thing at a time, run the same script on the same machine, and compare. For allocation hotspots, use JDK Flight Recorder.
+- **Statistics:** measure the lag between a `POST` and the stats reflecting it, and the number of counts dropped when the statistics service is stopped during a load run.
+
+### Limitations
+
+- **Sentence splitting** is rule-based. Abbreviations such as `Dr.` or `e.g.` split a sentence. A `.` counts as a decimal point only when digits sit on both sides, so `3.50` and `1.2.3` stay intact.
+- **Word counting** is independent of sentence splitting. `3.50` counts as two words (`3` and `50`) while staying in one sentence.
+- **Statistics are in memory per replica.** They reset on restart and are not shared between replicas.
+- **Statistics are best effort.** Failed publishes are not retried, so the totals can undercount, and they can lag the analysis response.
+- **Encodings:** only UTF-8 is accepted. Other encodings are rejected with 422 rather than detected. Only a UTF-8 byte-order mark is stripped.
+- **Size limit:** fixed at 2 MiB and held in memory, not streamed.
+- **Security:** no authentication, authorisation or rate limiting. The analysis and statistics endpoints are internal, but nothing enforces that. They should sit on a private network.
+- **Testing:** there are unit and slice tests only, with no end-to-end tests yet. No coverage figure has been measured.
+- **Platform:** Java 17, as set up on this machine.
